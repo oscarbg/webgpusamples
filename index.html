@@ -7,7 +7,7 @@
   <style>
     body {
       font-family: system-ui, -apple-system, sans-serif;
-      max-width: 640px;
+      max-width: 720px;
       margin: 48px auto;
       padding: 0 20px;
       line-height: 1.6;
@@ -24,21 +24,38 @@
       list-style: none;
       padding: 0;
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
       gap: 12px;
     }
-    li a {
-      display: block;
+    li {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
       padding: 12px 16px;
       background-color: #161b22;
       border: 1px solid #30363d;
       border-radius: 6px;
+    }
+    .folder-name {
+      font-weight: 600;
+      color: #e6edf3;
+    }
+    .links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    a {
+      padding: 4px 10px;
+      background-color: #21262d;
+      border: 1px solid #30363d;
+      border-radius: 4px;
       color: #58a6ff;
       text-decoration: none;
+      font-size: 0.85rem;
       font-weight: 500;
-      transition: border-color 0.2s, background-color 0.2s;
     }
-    li a:hover {
+    a:hover {
       border-color: #58a6ff;
       background-color: #1f242c;
     }
@@ -47,16 +64,76 @@
 <body>
   <h1>WebGPU Extension Samples</h1>
   <ul>
-    <li><a href="./atomvec2/">atomvec2</a></li>
-    <li><a href="./bindless/">bindless</a></li>
-    <li><a href="./buffer_view/">buffer_view</a></li>
-    <li><a href="./fragdepth/">fragdepth</a></li>
-    <li><a href="./hdr_p3linear/">hdr_p3linear</a></li>
-    <li><a href="./matmul/">matmul</a></li>
-    <li><a href="./mdi/">mdi</a></li>
-    <li><a href="./snorm10/">snorm10</a></li>
-    <li><a href="./subgroups/">subgroups</a></li>
-    <li><a href="./unaligned/">unaligned</a></li>
+    <li>
+      <span class="folder-name">atomvec2</span>
+      <div class="links">
+        <a href="./atomvec2/atomvec2webgpu.html">atomvec2webgpu.html</a>
+      </div>
+    </li>
+    <li>
+      <span class="folder-name">bindless</span>
+      <div class="links">
+        <a href="./bindless/index.html">index.html</a>
+        <a href="./bindless/index3.html">index3.html</a>
+      </div>
+    </li>
+    <li>
+      <span class="folder-name">buffer_view</span>
+      <div class="links">
+        <a href="./buffer_view/index.html">index.html</a>
+        <a href="./buffer_view/index2.html">index2.html</a>
+      </div>
+    </li>
+    <li>
+      <span class="folder-name">fragdepth</span>
+      <div class="links">
+        <a href="./fragdepth/index.html">index.html</a>
+        <a href="./fragdepth/index2.html">index2.html</a>
+      </div>
+    </li>
+    <li>
+      <span class="folder-name">hdr_p3linear</span>
+      <div class="links">
+        <a href="./hdr_p3linear/index.html">index.html</a>
+        <a href="./hdr_p3linear/index2.html">index2.html</a>
+      </div>
+    </li>
+    <li>
+      <span class="folder-name">matmul</span>
+      <div class="links">
+        <a href="./matmul/index.html">index.html</a>
+        <a href="./matmul/index2.html">index2.html</a>
+        <a href="./matmul/index3.html">index3.html</a>
+      </div>
+    </li>
+    <li>
+      <span class="folder-name">mdi</span>
+      <div class="links">
+        <a href="./mdi/index.html">index.html</a>
+      </div>
+    </li>
+    <li>
+      <span class="folder-name">snorm10</span>
+      <div class="links">
+        <a href="./snorm10/index.html">index.html</a>
+        <a href="./snorm10/index2.html">index2.html</a>
+      </div>
+    </li>
+    <li>
+      <span class="folder-name">subgroups</span>
+      <div class="links">
+        <a href="./subgroups/index.html">index.html</a>
+        <a href="./subgroups/index2.html">index2.html</a>
+      </div>
+    </li>
+    <li>
+      <span class="folder-name">unaligned</span>
+      <div class="links">
+        <a href="./unaligned/index.html">index.html</a>
+        <a href="./unaligned/index2.html">index2.html</a>
+        <a href="./unaligned/index3.html">index3.html</a>
+      </div>
+    </li>
   </ul>
 </body>
 </html>
