@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WebGPU Experimental Timestamp Query Inside Render Pass</title>
+  <style>
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0d1117;
+      color: #e6edf3;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 24px;
+    }
+    h1 {
+      font-size: 1.35rem;
+      margin-bottom: 12px;
+      text-align: center;
+    }
+    canvas {
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      background: #000;
+      max-width: 100%;
+    }
+    #hud {
+      margin-top: 16px;
+      padding: 14px 18px;
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.9rem;
+      line-height: 1.6;
+      min-width: 400px;
+    }
+    .error {
+      color: #ff7b72;
+    }
+    .note {
+      margin-top: 12px;
+      font-size: 0.82rem;
+      color: #8b949e;
+      max-width: 560px;
+      text-align: center;
+      line-height: 1.5;
+    }
+    code {
+      background: #21262d;
+      padding: 2px 5px;
+      border-radius: 4px;
+      color: #79c0ff;
+    }
+  </style>
+</head>
+<body>
+  <h1>Chromium Experimental: Timestamp Query Inside Render Pass</h1>
+  <canvas id="canvas" width="512" height="512"></canvas>
+  <div id="hud">Checking WebGPU features...</div>
+  <p class="note">
+    Requires Chromium/Chrome/Edge with <code>chrome://flags/#enable-unsafe-webgpu</code> enabled.<br />
+    Note: Results may be 0 or coarse on tile-based deferred rendering (TBDR) GPUs (e.g., Apple Silicon, mobile).
+  </p>
+
+  <script type="module">
+    const hud = document.getElementById('hud');
+    const canvas = document.getElementById('canvas');
+    const EXT_NAME = 'chromium-experimental-timestamp-query-inside-passes';
+
+    function showError(msg) {
+      hud.innerHTML = `<span class="error">${msg}</span>`;
+      console.error(msg);
+    }
+
+    async function init() {
+      if (!navigator.gpu) {
+        return showError('WebGPU is not supported in this browser.');
+      }
+
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) {
+        return showError('Failed to get GPUAdapter.');
+      }
+
+      // Check for the Chromium experimental extension
+      if (!adapter.features.has(EXT_NAME)) {
+        const available = [...adapter.features].join(', ') || 'none';
+        return showError(
+          `Adapter does not expose '${EXT_NAME}'.<br><br>` +
+          `Enable <code>chrome://flags/#enable-unsafe-webgpu</code> and restart Chrome.<br><br>` +
+          `<strong>Available adapter features:</strong> ${available}`
+        );
+      }
+
+      // Request both timestamp-query and the experimental inside-passes feature
+      const requiredFeatures = [EXT_NAME];
+      if (adapter.features.has('timestamp-query')) {
+        requiredFeatures.push('timestamp-query');
+      }
+
+      const device = await adapter.requestDevice({ requiredFeatures });
+
+      const context = canvas.getContext('webgpu');
+      const format = navigator.gpu.getPreferredCanvasFormat();
+      context.configure({ device, format, alphaMode: 'opaque' });
+
+      // 3 timestamps recorded INSIDE a single render pass:
+      // [0] Before Draw 1 (Light triangle)
+      // [1] Between Draw 1 and Draw 2
+      // [2] After Draw 2 (Heavy fragment shader triangle)
+      const queryCount = 3;
+      const queryByteSize = queryCount * BigInt64Array.BYTES_PER_ELEMENT;
+
+      const querySet = device.createQuerySet({
+        type: 'timestamp',
+        count: queryCount,
+      });
+
+      const resolveBuffer = device.createBuffer({
+        size: queryByteSize,
+        usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+      });
+
+      const readBuffers = [
+        device.createBuffer({ size: queryByteSize, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }),
+        device.createBuffer({ size: queryByteSize, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }),
+      ];
+      const isMapped = [false, false];
+
+      const uniformBuffer = device.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+
+      const shaderModule = device.createShaderModule({
+        code: /* wgsl */ `
+          struct Uniforms {
+            angle: f32,
+            heavyMode: f32,
+          };
+          @group(0) @binding(0) var<uniform> u: Uniforms;
+
+          struct VSOut {
+            @builtin(position) pos: vec4f,
+            @location(0) color: vec3f,
+          };
+
+          @vertex
+          fn vs(@builtin(vertex_index) idx: u32) -> VSOut {
+            var positions = array<vec2f, 3>(
+              vec2f( 0.0,  0.65),
+              vec2f(-0.65, -0.55),
+              vec2f( 0.65, -0.55)
+            );
+            var colors = array<vec3f, 3>(
+              vec3f(1.0, 0.30, 0.40),
+              vec3f(0.20, 0.85, 0.55),
+              vec3f(0.25, 0.60, 1.00)
+            );
+
+            let p = positions[idx];
+            let c = cos(u.angle);
+            let s = sin(u.angle);
+            let rotated = vec2f(p.x * c - p.y * s, p.x * s + p.y * c);
+
+            var out: VSOut;
+            out.pos = vec4f(rotated, 0.0, 1.0);
+            out.color = colors[idx];
+            return out;
+          }
+
+          @fragment
+          fn fs(in: VSOut) -> @location(0) vec4f {
+            var col = in.color;
+            if (u.heavyMode > 0.5) {
+              for (var i = 0; i < 128; i++) {
+                col = sin(col * 3.14159 + f32(i) * 0.02) * 0.5 + 0.5;
+              }
+            }
+            return vec4f(mix(in.color, col, 0.4), 1.0);
+          }
+        `,
+      });
+
+      const pipeline = device.createRenderPipeline({
+        layout: 'auto',
+        vertex: { module: shaderModule, entryPoint: 'vs' },
+        fragment: { module: shaderModule, entryPoint: 'fs', targets: [{ format }] },
+        primitive: { topology: 'triangle-list' },
+      });
+
+      const bindGroup = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: { buffer: uniformBuffer } }],
+      });
+
+      let frameIndex = 0;
+      let draw1Avg = 0;
+      let draw2Avg = 0;
+
+      function frame(timeMs) {
+        const angle = timeMs * 0.001;
+        const textureView = context.getCurrentTexture().createView();
+        const encoder = device.createCommandEncoder();
+
+        // Single Render Pass with writeTimestamp() calls INSIDE it
+        const pass = encoder.beginRenderPass({
+          colorAttachments: [{
+            view: textureView,
+            clearValue: { r: 0.06, g: 0.08, b: 0.12, a: 1.0 },
+            loadOp: 'clear',
+            storeOp: 'store',
+          }],
+        });
+
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bindGroup);
+
+        // Timestamp 0: Start of Draw 1
+        pass.writeTimestamp(querySet, 0);
+        device.queue.writeBuffer(uniformBuffer, 0, new Float32Array([angle, 0.0]));
+        pass.draw(3, 1, 0, 0);
+
+        // Timestamp 1: Between Draw 1 and Draw 2
+        pass.writeTimestamp(querySet, 1);
+        pass.draw(3, 800, 0, 0);
+
+        // Timestamp 2: End of Draw 2
+        pass.writeTimestamp(querySet, 2);
+
+        pass.end();
+
+        encoder.resolveQuerySet(querySet, 0, queryCount, resolveBuffer, 0);
+
+        const bufIdx = frameIndex % 2;
+        const canCopy = !isMapped[bufIdx];
+        if (canCopy) {
+          encoder.copyBufferToBuffer(resolveBuffer, 0, readBuffers[bufIdx], 0, queryByteSize);
+        }
+
+        device.queue.submit([encoder.finish()]);
+
+        if (canCopy) {
+          isMapped[bufIdx] = true;
+          readBuffers[bufIdx].mapAsync(GPUMapMode.READ).then(() => {
+            const times = new BigUint64Array(readBuffers[bufIdx].getMappedRange());
+            const draw1Ms = Number(times[1] - times[0]) / 1_000_000;
+            const draw2Ms = Number(times[2] - times[1]) / 1_000_000;
+            readBuffers[bufIdx].unmap();
+            isMapped[bufIdx] = false;
+
+            draw1Avg = draw1Avg === 0 ? draw1Ms : draw1Avg * 0.9 + draw1Ms * 0.1;
+            draw2Avg = draw2Avg === 0 ? draw2Ms : draw2Avg * 0.9 + draw2Ms * 0.1;
+
+            hud.innerHTML = `
+              <div><strong>Inside Pass — Draw 1 (1x):&nbsp;&nbsp;</strong> ${draw1Ms.toFixed(4)} ms (avg: ${draw1Avg.toFixed(4)} ms)</div>
+              <div><strong>Inside Pass — Draw 2 (800x):</strong> ${draw2Ms.toFixed(4)} ms (avg: ${draw2Avg.toFixed(4)} ms)</div>
+              <div><strong>Total Measured Inside Pass:</strong> ${(draw1Ms + draw2Ms).toFixed(4)} ms</div>
+            `;
+          });
+        }
+
+        frameIndex++;
+        requestAnimationFrame(frame);
+      }
+
+      requestAnimationFrame(frame);
+    }
+
+    init();
+  </script>
+</body>
+</html>
+
