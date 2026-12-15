@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WebGPU: snorm10-10-10-2 Vertex Format Sample</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #121212;
+      color: #eaeaea;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      margin: 0;
+      gap: 1rem;
+    }
+    canvas {
+      border: 2px solid #444;
+      border-radius: 6px;
+      background: #000;
+    }
+    #status {
+      width: 520px;
+      max-width: 92vw;
+      padding: 0.85rem 1rem;
+      border-radius: 6px;
+      background: #1e1e1e;
+      border: 1px solid #333;
+      font-family: monospace;
+      font-size: 0.85rem;
+      line-height: 1.45;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="gpuCanvas" width="420" height="420"></canvas>
+  <div id="status">Initializing WebGPU...</div>
+
+  <script type="module">
+    const statusEl = document.getElementById("status");
+    const canvas = document.getElementById("gpuCanvas");
+
+    function logStatus(msg, isError = false) {
+      statusEl.textContent = msg;
+      statusEl.style.color = isError ? "#ff6b6b" : "#8ce99a";
+    }
+
+    // Packs 4 floats in [-1.0, 1.0] into a single 32-bit snorm10-10-10-2 word
+    function packSnorm10_10_10_2(x, y, z, w) {
+      const clamp = (v) => Math.max(-1, Math.min(1, v));
+      // 10-bit signed two's complement: [-511, 511] masked to 0x3FF
+      const ix = Math.round(clamp(x) * 511) & 0x3ff;
+      const iy = Math.round(clamp(y) * 511) & 0x3ff;
+      const iz = Math.round(clamp(z) * 511) & 0x3ff;
+      // 2-bit signed two's complement: [-1, 1] masked to 0x3
+      const iw = Math.round(clamp(w) * 1) & 0x3;
+
+      return ((iw << 30) | (iz << 20) | (iy << 10) | ix) >>> 0;
+    }
+
+    async function init() {
+      if (!navigator.gpu) {
+        throw new Error("WebGPU is not supported in this browser.");
+      }
+
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) {
+        throw new Error("No suitable GPUAdapter found.");
+      }
+
+      const device = await adapter.requestDevice();
+      const context = canvas.getContext("webgpu");
+      const format = navigator.gpu.getPreferredCanvasFormat();
+      context.configure({ device, format, alphaMode: "opaque" });
+
+      // Each vertex is ONLY 8 bytes total (two packed 32-bit snorm10-10-10-2 attributes):
+      // - Attribute 0 (4 bytes): Position (x, y, z, w) in [-1.0, 1.0]
+      // - Attribute 1 (4 bytes): Normal   (nx, ny, nz, nw) in [-1.0, 1.0]
+      const vertices = new Uint32Array([
+        // Top vertex:    pos = (0.0,  0.75, 0.0, 1.0), normal = ( 0.0,  1.0, 0.3, 1.0)
+        packSnorm10_10_10_2(0.0, 0.75, 0.0, 1.0),
+        packSnorm10_10_10_2(0.0, 1.0, 0.3, 1.0),
+
+        // Bottom-left:   pos = (-0.75, -0.65, 0.0, 1.0), normal = (-0.8, -0.5, 0.3, 1.0)
+        packSnorm10_10_10_2(-0.75, -0.65, 0.0, 1.0),
+        packSnorm10_10_10_2(-0.8, -0.5, 0.3, 1.0),
+
+        // Bottom-right:  pos = ( 0.75, -0.65, 0.0, 1.0), normal = ( 0.8, -0.5, 0.3, 1.0)
+        packSnorm10_10_10_2(0.75, -0.65, 0.0, 1.0),
+        packSnorm10_10_10_2(0.8, -0.5, 0.3, 1.0),
+      ]);
+
+      const vertexBuffer = device.createBuffer({
+        size: vertices.byteLength,
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+      device.queue.writeBuffer(vertexBuffer, 0, vertices);
+
+      const shaderModule = device.createShaderModule({
+        code: `
+          struct VSIn {
+            @location(0) pos: vec4f,    // Decoded automatically from snorm10-10-10-2
+            @location(1) normal: vec4f, // Decoded automatically from snorm10-10-10-2
+          };
+
+          struct VSOut {
+            @builtin(position) clipPos: vec4f,
+            @location(0) normal: vec4f,
+          };
+
+          @vertex
+          fn vs(in: VSIn) -> VSOut {
+            var out: VSOut;
+            out.clipPos = vec4f(in.pos.xyz, 1.0);
+            out.normal = in.normal;
+            return out;
+          }
+
+          @fragment
+          fn fs(in: VSOut) -> @location(0) vec4f {
+            // Map signed normal [-1, 1] -> [0, 1] RGB to visualize negative & positive components
+            let n = normalize(in.normal.xyz);
+            return vec4f(n * 0.5 + 0.5, 1.0);
+          }
+        `,
+      });
+
+      let pipeline;
+      try {
+        pipeline = device.createRenderPipeline({
+          layout: "auto",
+          vertex: {
+            module: shaderModule,
+            entryPoint: "vs",
+            buffers: [
+              {
+                arrayStride: 8, // 2 x 4 bytes per vertex
+                attributes: [
+                  { format: "snorm10-10-10-2", offset: 0, shaderLocation: 0 },
+                  { format: "snorm10-10-10-2", offset: 4, shaderLocation: 1 },
+                ],
+              },
+            ],
+          },
+          fragment: {
+            module: shaderModule,
+            entryPoint: "fs",
+            targets: [{ format }],
+          },
+          primitive: { topology: "triangle-list" },
+        });
+      } catch (err) {
+        logStatus(
+          `Pipeline creation failed for "snorm10-10-10-2":\n${err.message}\n\n` +
+          `Note: "snorm10-10-10-2" requires Chrome 155+ (or a browser supporting the updated GPUVertexFormat enum).`,
+          true
+        );
+        return;
+      }
+
+      const encoder = device.createCommandEncoder();
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [
+          {
+            view: context.getCurrentTexture().createView(),
+            loadOp: "clear",
+            clearValue: { r: 0.08, g: 0.08, b: 0.1, a: 1.0 },
+            storeOp: "store",
+          },
+        ],
+      });
+      pass.setPipeline(pipeline);
+      pass.setVertexBuffer(0, vertexBuffer);
+      pass.draw(3);
+      pass.end();
+      device.queue.submit([encoder.finish()]);
+
+      logStatus(
+        `Success! Rendered with vertex format "snorm10-10-10-2"\n` +
+        `• Vertex stride: 8 bytes (packed position + packed normal)\n` +
+        `• Unpacked in WGSL directly as vec4f in [-1.0, 1.0]`
+      );
+    }
+
+    init().catch((err) => {
+      console.error(err);
+      logStatus(`Error: ${err.message}`, true);
+    });
+  </script>
+</body>
+</html>
+

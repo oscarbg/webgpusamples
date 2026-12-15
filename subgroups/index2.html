@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>WebGPU Subgroups Test</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --fg: #c9d1d9;
+    --border: #30363d;
+    --btn-bg: #21262d;
+  }
+  body.light {
+    --bg: #ffffff;
+    --fg: #1f2328;
+    --border: #d0d7de;
+    --btn-bg: #f6f8fa;
+  }
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    margin: 24px;
+    transition: background 0.15s, color 0.15s;
+  }
+  button {
+    background: var(--btn-bg);
+    color: var(--fg);
+    border: 1px solid var(--border);
+    padding: 6px 12px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-family: inherit;
+    margin-bottom: 12px;
+  }
+  pre {
+    background: rgba(128, 128, 128, 0.08);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px;
+    line-height: 1.5;
+    overflow-x: auto;
+  }
+</style>
+</head>
+<body>
+<button id="theme-toggle">Toggle Light / Dark</button>
+<pre id="out">Running WebGPU subgroups test...</pre>
+
+<script type="module">
+document.getElementById('theme-toggle').addEventListener('click', () => {
+  document.body.classList.toggle('light');
+});
+
+const out = document.getElementById('out');
+const log = (msg) => { out.textContent += '\n' + msg; console.log(msg); };
+
+async function run() {
+  if (!navigator.gpu) {
+    return log('❌ WebGPU is not supported in this browser.');
+  }
+
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) {
+    return log('❌ No GPUAdapter found.');
+  }
+
+  if (!adapter.features.has('subgroups')) {
+    return log('❌ "subgroups" feature is NOT supported on this adapter.');
+  }
+
+  log(`✅ "subgroups" supported! Hardware range: [${adapter.info.subgroupMinSize}, ${adapter.info.subgroupMaxSize}]`);
+
+  const device = await adapter.requestDevice({
+    requiredFeatures: ['subgroups']
+  });
+
+  const code = /* wgsl */`
+    enable subgroups;
+
+    struct Result {
+      sg_size: u32,
+      sg_lane: u32,
+      sg_sum: u32,
+    };
+
+    @group(0) @binding(0) var<storage, read_write> results: array<Result>;
+
+    @compute @workgroup_size(64)
+    fn main(
+      @builtin(global_invocation_id) gid: vec3u,
+      @builtin(subgroup_invocation_id) sg_lane: u32,
+      @builtin(subgroup_size) sg_size: u32
+    ) {
+      let sum = subgroupAdd(sg_lane);
+      results[gid.x] = Result(sg_size, sg_lane, sum);
+    }
+  `;
+
+  const module = device.createShaderModule({ code });
+  const pipeline = device.createComputePipeline({
+    layout: 'auto',
+    compute: { module, entryPoint: 'main' }
+  });
+
+  const count = 64;
+  const byteLength = count * 3 * 4;
+
+  const storageBuffer = device.createBuffer({
+    size: byteLength,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+  });
+
+  const readbackBuffer = device.createBuffer({
+    size: byteLength,
+    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+  });
+
+  const bindGroup = device.createBindGroup({
+    layout: pipeline.getBindGroupLayout(0),
+    entries: [{ binding: 0, resource: { buffer: storageBuffer } }]
+  });
+
+  const encoder = device.createCommandEncoder();
+  const pass = encoder.beginComputePass();
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0, bindGroup);
+  pass.dispatchWorkgroups(1);
+  pass.end();
+
+  encoder.copyBufferToBuffer(storageBuffer, 0, readbackBuffer, 0, byteLength);
+  device.queue.submit([encoder.finish()]);
+
+  await readbackBuffer.mapAsync(GPUMapMode.READ);
+  const data = new Uint32Array(readbackBuffer.getMappedRange());
+
+  const activeSubgroupSize = data[0];
+  const expected = (activeSubgroupSize * (activeSubgroupSize - 1)) / 2;
+
+  log(`Active subgroup_size: ${activeSubgroupSize}`);
+  log(`Thread 0 -> lane: ${data[1]}, subgroupAdd(lane): ${data[2]} (expected: ${expected})`);
+  log(`Thread 1 -> lane: ${data[4]}, subgroupAdd(lane): ${data[5]} (expected: ${expected})`);
+
+  readbackBuffer.unmap();
+}
+
+run().catch(err => log('❌ Error: ' + err.message));
+</script>
+</body>
+</html>
+

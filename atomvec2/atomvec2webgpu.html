@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html>
+<body>
+<pre id="output">Running WebGPU atomic-vec2u-min-max demo...</pre>
+<script type="module">
+const out = document.getElementById('output');
+
+async function run() {
+  if (!navigator.gpu) {
+    out.textContent = 'WebGPU is not supported in this browser.';
+    return;
+  }
+
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter || !adapter.features.has('atomic-vec2u-min-max')) {
+    out.textContent = 'Feature "atomic-vec2u-min-max" is not supported on this device/browser.';
+    return;
+  }
+
+  const device = await adapter.requestDevice({
+    requiredFeatures: ['atomic-vec2u-min-max']
+  });
+
+  const shaderCode = `
+    enable atomic_vec2u_min_max;
+
+    @group(0) @binding(0) var<storage, read_write> output_atomic: atomic<vec2u>;
+
+    @compute @workgroup_size(4)
+    fn main(@builtin(global_invocation_id) id: vec3u) {
+      // Simulate packed (payload, depth) pairs where .y is the high 32 bits (depth)
+      // and .x is the low 32 bits (thread ID / payload).
+      let depths = array<u32, 4>(500u, 120u, 850u, 120u);
+      let candidate = vec2u(id.x, depths[id.x]);
+
+      // Atomically keep the entry with the smallest 64-bit value (lowest depth, tie-broken by lowest ID)
+      atomicStoreMin(&output_atomic, candidate);
+    }
+  `;
+
+  const module = device.createShaderModule({ code: shaderCode });
+  const pipeline = device.createComputePipeline({
+    layout: 'auto',
+    compute: { module, entryPoint: 'main' }
+  });
+
+  // Initialize buffer with max u32 values (0xFFFFFFFF, 0xFFFFFFFF)
+  const storageBuffer = device.createBuffer({
+    size: 8,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+  });
+  device.queue.writeBuffer(storageBuffer, 0, new Uint32Array([0xFFFFFFFF, 0xFFFFFFFF]));
+
+  const readBuffer = device.createBuffer({
+    size: 8,
+    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+  });
+
+  const bindGroup = device.createBindGroup({
+    layout: pipeline.getBindGroupLayout(0),
+    entries: [{ binding: 0, resource: { buffer: storageBuffer } }]
+  });
+
+  const encoder = device.createCommandEncoder();
+  const pass = encoder.beginComputePass();
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0, bindGroup);
+  pass.dispatchWorkgroups(1);
+  pass.end();
+  encoder.copyBufferToBuffer(storageBuffer, 0, readBuffer, 0, 8);
+  device.queue.submit([encoder.finish()]);
+
+  await readBuffer.mapAsync(GPUMapMode.READ);
+  const result = new Uint32Array(readBuffer.getMappedRange());
+  out.textContent = `Winning (ID, Depth): (${result[0]}, ${result[1]})`; // Expected: (1, 120)
+  readBuffer.unmap();
+}
+
+run().catch(err => out.textContent = err.message);
+</script>
+</body>
+</html>

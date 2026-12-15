@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html>
+<body>
+<pre id="out">Running WebGPU subgroups test...</pre>
+<script type="module">
+const out = document.getElementById('out');
+const log = (msg) => { out.textContent += '\n' + msg; console.log(msg); };
+
+async function run() {
+  if (!navigator.gpu) {
+    return log('❌ WebGPU is not supported in this browser.');
+  }
+
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) {
+    return log('❌ No GPUAdapter found.');
+  }
+
+  // 1. Check if the adapter supports the "subgroups" feature
+  if (!adapter.features.has('subgroups')) {
+    return log('❌ "subgroups" feature is NOT supported on this adapter.');
+  }
+
+  log(`✅ "subgroups" supported! Hardware range: [${adapter.info.subgroupMinSize}, ${adapter.info.subgroupMaxSize}]`);
+
+  // 2. Request the device with "subgroups" enabled
+  const device = await adapter.requestDevice({
+    requiredFeatures: ['subgroups']
+  });
+
+  // 3. WGSL shader using `enable subgroups;` and `subgroupAdd`
+  const code = /* wgsl */`
+    enable subgroups;
+
+    struct Result {
+      sg_size: u32,
+      sg_lane: u32,
+      sg_sum: u32,
+    };
+
+    @group(0) @binding(0) var<storage, read_write> results: array<Result>;
+
+    @compute @workgroup_size(64)
+    fn main(
+      @builtin(global_invocation_id) gid: vec3u,
+      @builtin(subgroup_invocation_id) sg_lane: u32,
+      @builtin(subgroup_size) sg_size: u32
+    ) {
+      // Sum sg_lane across all active threads in the subgroup
+      let sum = subgroupAdd(sg_lane);
+
+      results[gid.x] = Result(sg_size, sg_lane, sum);
+    }
+  `;
+
+  const module = device.createShaderModule({ code });
+  const pipeline = device.createComputePipeline({
+    layout: 'auto',
+    compute: { module, entryPoint: 'main' }
+  });
+
+  // 64 threads * 3 u32s (12 bytes each)
+  const count = 64;
+  const byteLength = count * 3 * 4;
+
+  const storageBuffer = device.createBuffer({
+    size: byteLength,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+  });
+
+  const readbackBuffer = device.createBuffer({
+    size: byteLength,
+    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+  });
+
+  const bindGroup = device.createBindGroup({
+    layout: pipeline.getBindGroupLayout(0),
+    entries: [{ binding: 0, resource: { buffer: storageBuffer } }]
+  });
+
+  const encoder = device.createCommandEncoder();
+  const pass = encoder.beginComputePass();
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0, bindGroup);
+  pass.dispatchWorkgroups(1);
+  pass.end();
+
+  encoder.copyBufferToBuffer(storageBuffer, 0, readbackBuffer, 0, byteLength);
+  device.queue.submit([encoder.finish()]);
+
+  await readbackBuffer.mapAsync(GPUMapMode.READ);
+  const data = new Uint32Array(readbackBuffer.getMappedRange());
+
+  const activeSubgroupSize = data[0];
+  log(`Active subgroup_size: ${activeSubgroupSize}`);
+  log(`Thread 0 -> lane: ${data[1]}, subgroupAdd(lane): ${data[2]} (expected: ${(activeSubgroupSize * (activeSubgroupSize - 1)) / 2})`);
+  log(`Thread 1 -> lane: ${data[4]}, subgroupAdd(lane): ${data[5]}`);
+
+  readbackBuffer.unmap();
+}
+
+run().catch(err => log('❌ Error: ' + err.message));
+</script>
+</body>
+</html>
+

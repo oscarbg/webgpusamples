@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WebGPU: texture-compression-unaligned Sample</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #121212;
+      color: #eaeaea;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      margin: 0;
+      gap: 1rem;
+    }
+    canvas {
+      border: 2px solid #444;
+      image-rendering: pixelated;
+      background: #000;
+    }
+    #status {
+      max-width: 600px;
+      padding: 0.75rem 1rem;
+      border-radius: 6px;
+      background: #1e1e1e;
+      font-family: monospace;
+      font-size: 0.9rem;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="gpuCanvas" width="400" height="400"></canvas>
+  <div id="status">Initializing WebGPU...</div>
+
+  <script type="module">
+    const statusEl = document.getElementById("status");
+    const canvas = document.getElementById("gpuCanvas");
+
+    function logStatus(msg, isError = false) {
+      statusEl.textContent = msg;
+      statusEl.style.color = isError ? "#ff6b6b" : "#8ce99a";
+    }
+
+    async function init() {
+      if (!navigator.gpu) {
+        throw new Error("WebGPU is not supported in this browser.");
+      }
+
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) {
+        throw new Error("No GPUAdapter found.");
+      }
+
+      // Check for texture-compression-unaligned + a 4x4 block format (BC1 or ETC2)
+      if (!adapter.features.has("texture-compression-unaligned")) {
+        throw new Error("Adapter does not support 'texture-compression-unaligned'.");
+      }
+
+      let format = null;
+      const requiredFeatures = ["texture-compression-unaligned"];
+
+      if (adapter.features.has("texture-compression-bc")) {
+        format = "bc1-rgba-unorm";
+        requiredFeatures.push("texture-compression-bc");
+      } else if (adapter.features.has("texture-compression-etc2")) {
+        format = "etc2-rgb8unorm";
+        requiredFeatures.push("texture-compression-etc2");
+      } else {
+        throw new Error("Adapter supports neither 'texture-compression-bc' nor 'texture-compression-etc2'.");
+      }
+
+      const device = await adapter.requestDevice({ requiredFeatures });
+
+      // Configure canvas
+      const context = canvas.getContext("webgpu");
+      const canvasFormat = navigator.gpu.getPreferredCanvasFormat();
+      context.configure({
+        device,
+        format: canvasFormat,
+        alphaMode: "opaque",
+      });
+
+      // 1. Create an UNALIGNED 10x10 compressed texture (not a multiple of 4x4!)
+      const width = 10;
+      const height = 10;
+      const texture = device.createTexture({
+        label: "unaligned-10x10-compressed",
+        size: [width, height, 1],
+        format,
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+
+      // 2. Build 3x3 blocks (12x12 texels) of 8-byte blocks
+      // Rightmost column and bottom row of blocks are partially clipped at 10x10.
+      const blockWidth = 4;
+      const blockHeight = 4;
+      const bytesPerBlock = 8;
+      const blocksX = Math.ceil(width / blockWidth);   // 3
+      const blocksY = Math.ceil(height / blockHeight); // 3
+      const bytesPerRow = blocksX * bytesPerBlock;     // 24 bytes
+
+      const data = new Uint8Array(bytesPerRow * blocksY);
+
+      // 9 distinct block colors so you can clearly see the 4x4 blocks clipped at 10x10
+      const rgbColors = [,  ,  ,
+ ,  [255, 60, 255], ,
+ ,  [160, 80, 255], ,
+      ];
+
+      for (let by = 0; by < blocksY; by++) {
+        for (let bx = 0; bx < blocksX; bx++) {
+          const idx = by * blocksX + bx;
+          const offset = idx * bytesPerBlock;
+          const [r, g, b] = rgbColors[idx];
+
+          if (format === "bc1-rgba-unorm") {
+            // Ensure color0 > color1 so BC1 uses 4-color opaque mode (alpha = 1.0)
+            const rgb565 = Math.max(1, ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+            data[offset + 0] = rgb565 & 0xff;
+            data[offset + 1] = (rgb565 >> 8) & 0xff;
+            data[offset + 2] = 0x00; // color1 = 0
+            data[offset + 3] = 0x00;
+            // bytes 4..7 remain 0 -> every texel picks color0
+          } else {
+            // ETC2 individual mode solid color block (base RGB444 + 0 modifiers)
+            data[offset + 0] = (r & 0xf0) | (r >> 4);
+            data[offset + 1] = (g & 0xf0) | (g >> 4);
+            data[offset + 2] = (b & 0xf0) | (b >> 4);
+            data[offset + 3] = 0x00; // diff=0, flip=0, tables=0
+            // bytes 4..7 remain 0
+          }
+        }
+      }
+
+      // 3. Upload data using the exact unaligned size (10x10)
+      device.queue.writeTexture(
+        { texture },
+        data,
+        { bytesPerRow, rowsPerImage: blocksY },
+        { width, height, depthOrArrayLayers: 1 }
+      );
+
+      // 4. Render full-screen quad sampling the 10x10 texture
+      const shaderModule = device.createShaderModule({
+        code: `
+          struct VSOut {
+            @builtin(position) pos: vec4f,
+            @location(0) uv: vec2f,
+          };
+
+          @vertex
+          fn vs(@builtin(vertex_index) vid: u32) -> VSOut {
+            var pos = array<vec2f, 6>(
+              vec2f(-1.0, -1.0), vec2f( 1.0, -1.0), vec2f(-1.0,  1.0),
+              vec2f(-1.0,  1.0), vec2f( 1.0, -1.0), vec2f( 1.0,  1.0)
+            );
+            var uv = array<vec2f, 6>(
+              vec2f(0.0, 1.0), vec2f(1.0, 1.0), vec2f(0.0, 0.0),
+              vec2f(0.0, 0.0), vec2f(1.0, 1.0), vec2f(1.0, 0.0)
+            );
+            var out: VSOut;
+            out.pos = vec4f(pos[vid], 0.0, 1.0);
+            out.uv = uv[vid];
+            return out;
+          }
+
+          @group(0) @binding(0) var samp: sampler;
+          @group(0) @binding(1) var tex: texture_2d<f32>;
+
+          @fragment
+          fn fs(in: VSOut) -> @location(0) vec4f {
+            return textureSample(tex, samp, in.uv);
+          }
+        `,
+      });
+
+      const pipeline = device.createRenderPipeline({
+        layout: "auto",
+        vertex: { module: shaderModule, entryPoint: "vs" },
+        fragment: {
+          module: shaderModule,
+          entryPoint: "fs",
+          targets: [{ format: canvasFormat }],
+        },
+        primitive: { topology: "triangle-list" },
+      });
+
+      // Nearest filtering reveals individual texels clearly
+      const sampler = device.createSampler({
+        magFilter: "nearest",
+        minFilter: "nearest",
+      });
+
+      const bindGroup = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: sampler },
+          { binding: 1, resource: texture.createView() },
+        ],
+      });
+
+      const encoder = device.createCommandEncoder();
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [
+          {
+            view: context.getCurrentTexture().createView(),
+            loadOp: "clear",
+            clearValue: { r: 0.1, g: 0.1, b: 0.1, a: 1.0 },
+            storeOp: "store",
+          },
+        ],
+      });
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bindGroup);
+      pass.draw(6);
+      pass.end();
+      device.queue.submit([encoder.finish()]);
+
+      logStatus(
+        `Success!\n` +
+        `Format: ${format}\n` +
+        `Texture Size: ${width}x${height} (unaligned to 4x4 blocks)\n` +
+        `Uploaded Grid: ${blocksX}x${blocksY} blocks (right/bottom blocks clipped to 2px)`
+      );
+    }
+
+    init().catch((err) => {
+      console.error(err);
+      logStatus(`Error: ${err.message}`, true);
+    });
+  </script>
+</body>
+</html>
+

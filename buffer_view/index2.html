@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WebGPU WGSL buffer_view Sample</title>
+  <style>
+    body {
+      margin: 0;
+      background: #111;
+      color: #eee;
+      font-family: system-ui, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+    }
+    canvas {
+      border: 1px solid #333;
+      width: 512px;
+      height: 512px;
+    }
+    #status {
+      margin-bottom: 12px;
+      font-size: 14px;
+    }
+  </style>
+</head>
+<body>
+  <div id="status">Initializing WebGPU...</div>
+  <canvas id="gpuCanvas" width="512" height="512"></canvas>
+
+  <script type="module">
+    const statusEl = document.getElementById("status");
+    const canvas = document.getElementById("gpuCanvas");
+
+    async function init() {
+      if (!navigator.gpu) {
+        statusEl.textContent = "WebGPU is not supported in this browser.";
+        return;
+      }
+
+      if (!navigator.gpu.wgslLanguageFeatures.has("buffer_view")) {
+        statusEl.textContent = "WGSL 'buffer_view' extension is not supported in this browser (requires Chrome 153+).";
+        return;
+      }
+
+      const adapter = await navigator.gpu.requestAdapter();
+      const device = await adapter.requestDevice();
+      device.pushErrorScope("validation");
+
+      const context = canvas.getContext("webgpu");
+      const format = navigator.gpu.getPreferredCanvasFormat();
+      context.configure({ device, format });
+
+      const byteSize = 48;
+      const rawBytes = new ArrayBuffer(byteSize);
+      const u32View = new Uint32Array(rawBytes);
+      const f32View = new Float32Array(rawBytes);
+
+      u32View[0] = 3;
+      u32View.set([0, 1, 2], 1);
+      f32View.set([
+         0.0,  0.6,
+        -0.6, -0.6,
+         0.6, -0.6,
+      ], 4);
+
+      const mixedBuffer = device.createBuffer({
+        size: byteSize,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      device.queue.writeBuffer(mixedBuffer, 0, rawBytes);
+
+      const shaderModule = device.createShaderModule({
+        code: /* wgsl */ `
+          requires buffer_view;
+
+          @group(0) @binding(0) var<storage, read> mesh_data : buffer;
+
+          struct VertexOut {
+            @builtin(position) position : vec4f,
+            @location(0) color : vec3f,
+          };
+
+          @vertex
+fn vs_main(@builtin(vertex_index) vid : u32) -> VertexOut {
+  let index_count = *bufferView<u32>(&mesh_data, 0u);
+
+  let indices_bytes = index_count * 4u;
+  let indices = bufferArrayView<array<u32>>(&mesh_data, 4u, indices_bytes);
+  let idx = (*indices)[vid];
+
+  let verts_offset = 4u + indices_bytes;
+  let positions = bufferArrayView<array<vec2f>>(&mesh_data, verts_offset, 24u);
+  let pos = (*positions)[idx];
+
+  var colors = array<vec3f, 3>(
+    vec3f(1.0, 0.2, 0.3),
+    vec3f(0.2, 1.0, 0.4),
+    vec3f(0.2, 0.5, 1.0)
+  );
+
+  var out : VertexOut;
+  out.position = vec4f(pos, 0.0, 1.0);
+  out.color = colors[idx];
+  return out;
+}
+
+
+
+          @fragment
+          fn fs_main(in : VertexOut) -> @location(0) vec4f {
+            return vec4f(in.color, 1.0);
+          }
+        `,
+      });
+
+      const pipeline = device.createRenderPipeline({
+        layout: "auto",
+        vertex: {
+          module: shaderModule,
+          entryPoint: "vs_main",
+        },
+        fragment: {
+          module: shaderModule,
+          entryPoint: "fs_main",
+          targets: [{ format }],
+        },
+      });
+
+      const bindGroup = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          {
+            binding: 0,
+            resource: { buffer: mixedBuffer },
+          },
+        ],
+      });
+
+      const encoder = device.createCommandEncoder();
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [
+          {
+            view: context.getCurrentTexture().createView(),
+            clearValue: { r: 0.08, g: 0.08, b: 0.1, a: 1.0 },
+            loadOp: "clear",
+            storeOp: "store",
+          },
+        ],
+      });
+
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bindGroup);
+      pass.draw(3);
+      pass.end();
+
+      device.queue.submit([encoder.finish()]);
+
+      const gpuError = await device.popErrorScope();
+      if (gpuError) {
+        statusEl.textContent = `WebGPU Error: ${gpuError.message}`;
+      } else {
+        statusEl.textContent = "Rendered triangle using WGSL buffer_view!";
+      }
+    }
+
+    init().catch((err) => {
+      statusEl.textContent = `Error: ${err.message}`;
+      console.error(err);
+    });
+  </script>
+</body>
+</html>
+

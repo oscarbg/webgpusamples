@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <title>WebGPU Subgroup Matrix 64x64 FP16</title>
+  <style>
+    body { font-family: system-ui, sans-serif; padding: 20px; line-height: 1.4; }
+    .config-box { background: #f4f4f9; padding: 12px; border-radius: 6px; margin-bottom: 16px; font-family: monospace; white-space: pre-wrap; }
+    .matrix-card { border: 1px solid #ccc; border-radius: 6px; padding: 12px; background: #fff; overflow-x: auto; }
+    table { border-collapse: collapse; font-family: monospace; font-size: 11px; }
+    td { border: 1px solid #e5e5e5; padding: 2px 4px; text-align: right; min-width: 18px; }
+    .error { color: #b00020; font-weight: bold; }
+  </style>
+</head>
+<body>
+  <h2>WebGPU Subgroup Matrix: 64×64 (FP16 → FP32)</h2>
+  
+  <div id="status" class="config-box">Iniciando WebGPU...</div>
+  <div id="matrix-container"></div>
+
+  <script type="module">
+    const statusDiv = document.getElementById('status');
+    const containerDiv = document.getElementById('matrix-container');
+
+    function renderMatrixHTML(title, data, rows, cols) {
+      const card = document.createElement('div');
+      card.className = 'matrix-card';
+      
+      let html = `<h3>${title} (${rows}×${cols})</h3><table>`;
+      for (let r = 0; r < rows; r++) {
+        html += '<tr>';
+        for (let c = 0; c < cols; c++) {
+          const val = data[r * cols + c];
+          html += `<td>${Number.isInteger(val) ? val : val.toFixed(1)}</td>`;
+        }
+        html += '</tr>';
+      }
+      html += '</table>';
+      card.innerHTML = html;
+      containerDiv.appendChild(card);
+    }
+
+    async function run() {
+      if (!navigator.gpu) {
+        statusDiv.innerHTML = '<span class="error">Error: WebGPU no está disponible.</span>';
+        return;
+      }
+
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter || 
+          !adapter.features.has('chromium-experimental-subgroup-matrix') || 
+          !adapter.features.has('shader-f16')) {
+        statusDiv.innerHTML = '<span class="error">Error: Se requiere "chromium-experimental-subgroup-matrix" y "shader-f16".</span>';
+        return;
+      }
+
+      // Buscar configuración f16 -> f32 (o f16 -> f16 como fallback)
+      const configs = adapter.info.subgroupMatrixConfigs || [];
+      const config = configs.find(c => c.componentType === 'f16' && c.resultComponentType === 'f32') ||
+                     configs.find(c => c.componentType === 'f16' && c.resultComponentType === 'f16');
+      
+      if (!config) {
+        statusDiv.innerHTML = `<span class="error">No hay config f16 disponible. Configs:\n${JSON.stringify(configs, null, 2)}</span>`;
+        return;
+      }
+
+      const { M, N, K } = config;
+      const outType = config.resultComponentType;
+      const subgroupSize = adapter.info.subgroupMaxSize || 32;
+      const DIM = 64; // Tamaño global de las matrices (64x64)
+
+      if (DIM % M !== 0 || DIM % N !== 0 || DIM % K !== 0) {
+        statusDiv.innerHTML = `<span class="error">64 no es divisible por M=${M}, N=${N}, K=${K}.</span>`;
+        return;
+      }
+
+      statusDiv.innerHTML = `<strong>Configuración Hardware Seleccionada:</strong>\nTile: M = ${M} | N = ${N} | K = ${K} | Matriz Global: ${DIM}×${DIM}\nTipos: f16 -> ${outType} | subgroupMaxSize = ${subgroupSize}`;
+
+      const device = await adapter.requestDevice({
+        requiredFeatures: ['subgroups', 'shader-f16', 'chromium-experimental-subgroup-matrix']
+      });
+
+      device.pushErrorScope('validation');
+
+      // Inicializar A (64x64 Identidad en FP16) y B (64x64 Unos en FP16)
+      const arrayA = new Float16Array(DIM * DIM);
+      for (let i = 0; i < DIM; i++) {
+        arrayA[i * DIM + i] = 1.0;
+      }
+      const arrayB = new Float16Array(DIM * DIM).fill(1.0);
+
+      const createBuffer = (typedArray, usage) => {
+        const buf = device.createBuffer({
+          size: typedArray.byteLength,
+          usage,
+          mappedAtCreation: true
+        });
+        new typedArray.constructor(buf.getMappedRange()).set(typedArray);
+        buf.unmap();
+        return buf;
+      };
+
+      const bytesPerOutElement = outType === 'f32' ? 4 : 2;
+      const bufA = createBuffer(arrayA, GPUBufferUsage.STORAGE);
+      const bufB = createBuffer(arrayB, GPUBufferUsage.STORAGE);
+      const bufC = device.createBuffer({
+        size: DIM * DIM * bytesPerOutElement,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+      });
+      const readbackBuf = device.createBuffer({
+        size: DIM * DIM * bytesPerOutElement,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+      });
+
+      const wgslCode = /* wgsl */`
+        enable f16;
+        enable chromium_experimental_subgroup_matrix;
+
+        @group(0) @binding(0) var<storage, read> matA : array<f16>;
+        @group(0) @binding(1) var<storage, read> matB : array<f16>;
+        @group(0) @binding(2) var<storage, read_write> matC : array<${outType}>;
+
+        const DIM : u32 = ${DIM}u;
+        const M : u32 = ${M}u;
+        const N : u32 = ${N}u;
+        const K : u32 = ${K}u;
+
+        @compute @workgroup_size(${subgroupSize}, 1, 1)
+        fn main(@builtin(workgroup_id) wg_id : vec3<u32>) {
+          let row = wg_id.y * M;
+          let col = wg_id.x * N;
+
+          // Inicializar acumulador en ceros
+          var acc = subgroup_matrix_result<${outType}, ${N}, ${M}>();
+
+          // Recorrer la dimensión K en bloques de tamaño K
+          for (var k : u32 = 0u; k < DIM; k += K) {
+            let offsetA = row * DIM + k;
+            let offsetB = k * DIM + col;
+
+            let a = subgroupMatrixLoad<subgroup_matrix_left<f16, ${K}, ${M}>>(&matA, offsetA, false, DIM);
+            let b = subgroupMatrixLoad<subgroup_matrix_right<f16, ${N}, ${K}>>(&matB, offsetB, false, DIM);
+
+            acc = subgroupMatrixMultiplyAccumulate(a, b, acc);
+          }
+
+          let offsetC = row * DIM + col;
+          subgroupMatrixStore(&matC, offsetC, acc, false, DIM);
+        }
+      `;
+
+      const module = device.createShaderModule({ code: wgslCode });
+      const pipeline = device.createComputePipeline({
+        layout: 'auto',
+        compute: { module, entryPoint: 'main' }
+      });
+
+      const bindGroup = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: bufA } },
+          { binding: 1, resource: { buffer: bufB } },
+          { binding: 2, resource: { buffer: bufC } }
+        ]
+      });
+
+      const encoder = device.createCommandEncoder();
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bindGroup);
+      // Despachar un workgroup por cada bloque M x N de la matriz resultado
+      pass.dispatchWorkgroups(DIM / N, DIM / M, 1);
+      pass.end();
+
+      encoder.copyBufferToBuffer(bufC, 0, readbackBuf, 0, DIM * DIM * bytesPerOutElement);
+      device.queue.submit([encoder.finish()]);
+
+      const gpuError = await device.popErrorScope();
+      if (gpuError) {
+        statusDiv.innerHTML += `\n\n<span class="error">Error WebGPU:\n${gpuError.message}</span>`;
+        return;
+      }
+
+      await readbackBuf.mapAsync(GPUMapMode.READ);
+      const rawBuffer = readbackBuf.getMappedRange();
+      const resultC = outType === 'f32' ? new Float32Array(rawBuffer) : new Float16Array(rawBuffer);
+
+      // Imprimir únicamente la Matriz C (64x64)
+      renderMatrixHTML('Matriz C (Resultado = A × B)', resultC, DIM, DIM);
+      readbackBuf.unmap();
+    }
+
+    run().catch(err => {
+      statusDiv.innerHTML += `\n\n<span class="error">Excepción: ${err.message}</span>`;
+    });
+  </script>
+</body>
+</html>
+

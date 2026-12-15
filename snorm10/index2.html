@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WebGPU: snorm10-10-10-2 2-Bit W Channel Verification</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #121212;
+      color: #eaeaea;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      margin: 0;
+      gap: 1rem;
+    }
+    .canvas-wrap {
+      position: relative;
+      width: 560px;
+      max-width: 94vw;
+    }
+    canvas {
+      width: 100%;
+      height: auto;
+      display: block;
+      border: 2px solid #444;
+      border-radius: 6px;
+      background: #000;
+    }
+    .labels {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      width: 560px;
+      max-width: 94vw;
+      text-align: center;
+      font-family: monospace;
+      font-size: 0.85rem;
+      color: #ccc;
+    }
+    #status {
+      width: 560px;
+      max-width: 94vw;
+      padding: 0.85rem 1rem;
+      border-radius: 6px;
+      background: #1e1e1e;
+      border: 1px solid #333;
+      font-family: monospace;
+      font-size: 0.85rem;
+      line-height: 1.5;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <div class="labels">
+    <div>w = -2 (0b10)<br/>Expected: -1.0</div>
+    <div>w = -1 (0b11)<br/>Expected: -1.0</div>
+    <div>w =  0 (0b00)<br/>Expected:  0.0</div>
+    <div>w = +1 (0b01)<br/>Expected: +1.0</div>
+  </div>
+
+  <div class="canvas-wrap">
+    <canvas id="gpuCanvas" width="560" height="220"></canvas>
+  </div>
+
+  <div id="status">Initializing WebGPU...</div>
+
+  <script type="module">
+    const statusEl = document.getElementById("status");
+    const canvas = document.getElementById("gpuCanvas");
+
+    function logStatus(msg, isError = false) {
+      statusEl.textContent = msg;
+      statusEl.style.color = isError ? "#ff6b6b" : "#8ce99a";
+    }
+
+    // Packs x, y, z floats in [-1, 1] and an explicit 2-bit signed integer w in [-2, -1, 0, 1]
+    function packWithRawW(x, y, z, rawSignedW) {
+      const clamp = (v) => Math.max(-1, Math.min(1, v));
+      const ix = Math.round(clamp(x) * 511) & 0x3ff;
+      const iy = Math.round(clamp(y) * 511) & 0x3ff;
+      const iz = Math.round(clamp(z) * 511) & 0x3ff;
+      const iw = rawSignedW & 0x3; // Two's complement 2-bit mask (-2->2, -1->3, 0->0, 1->1)
+      return ((iw << 30) | (iz << 20) | (iy << 10) | ix) >>> 0;
+    }
+
+    async function init() {
+      if (!navigator.gpu) {
+        throw new Error("WebGPU is not supported in this browser.");
+      }
+
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) {
+        throw new Error("No suitable GPUAdapter found.");
+      }
+
+      const device = await adapter.requestDevice();
+      const context = canvas.getContext("webgpu");
+      const format = navigator.gpu.getPreferredCanvasFormat();
+      context.configure({ device, format, alphaMode: "opaque" });
+
+      // Build 4 side-by-side quads testing w = -2, -1, 0, +1
+      const wCases = [-2, -1, 0, 1];
+      const vertexData = [];
+
+      wCases.forEach((rawW, idx) => {
+        const x0 = -1.0 + idx * 0.5 + 0.03;
+        const x1 = -1.0 + (idx + 1) * 0.5 - 0.03;
+        const y0 = -0.75;
+        const y1 = 0.75;
+
+        const quad = [
+          [x0, y0], [x1, y0], [x0, y1],
+          [x0, y1], [x1, y0], [x1, y1],
+        ];
+
+        for (const [qx, qy] of quad) {
+          vertexData.push(packWithRawW(qx, qy, 0.0, rawW));
+        }
+      });
+
+      const vertices = new Uint32Array(vertexData);
+      const vertexBuffer = device.createBuffer({
+        size: vertices.byteLength,
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+      device.queue.writeBuffer(vertexBuffer, 0, vertices);
+
+      const shaderModule = device.createShaderModule({
+        code: `
+          struct VSOut {
+            @builtin(position) pos: vec4f,
+            @location(0) @interpolate(flat) decodedW: f32,
+          };
+
+          @vertex
+          fn vs(@location(0) packed: vec4f) -> VSOut {
+            var out: VSOut;
+            out.pos = vec4f(packed.xy, 0.0, 1.0);
+            out.decodedW = packed.w;
+            return out;
+          }
+
+          @fragment
+          fn fs(in: VSOut) -> @location(0) vec4f {
+            let w = in.decodedW;
+
+            // Color-code exact decoded values:
+            // w == -1.0 -> Pure Red
+            // w ==  0.0 -> Neutral Gray
+            // w == +1.0 -> Pure Green
+            // Any unexpected value -> Bright Magenta
+            if (abs(w - (-1.0)) < 0.001) {
+              return vec4f(0.95, 0.2, 0.2, 1.0);
+            } else if (abs(w - 0.0) < 0.001) {
+              return vec4f(0.45, 0.45, 0.45, 1.0);
+            } else if (abs(w - 1.0) < 0.001) {
+              return vec4f(0.2, 0.9, 0.35, 1.0);
+            }
+            return vec4f(1.0, 0.0, 1.0, 1.0);
+          }
+        `,
+      });
+
+      const pipeline = device.createRenderPipeline({
+        layout: "auto",
+        vertex: {
+          module: shaderModule,
+          entryPoint: "vs",
+          buffers: [
+            {
+              arrayStride: 4,
+              attributes: [
+                { format: "snorm10-10-10-2", offset: 0, shaderLocation: 0 },
+              ],
+            },
+          ],
+        },
+        fragment: {
+          module: shaderModule,
+          entryPoint: "fs",
+          targets: [{ format }],
+        },
+        primitive: { topology: "triangle-list" },
+      });
+
+      const encoder = device.createCommandEncoder();
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [
+          {
+            view: context.getCurrentTexture().createView(),
+            loadOp: "clear",
+            clearValue: { r: 0.08, g: 0.08, b: 0.1, a: 1.0 },
+            storeOp: "store",
+          },
+        ],
+      });
+      pass.setPipeline(pipeline);
+      pass.setVertexBuffer(0, vertexBuffer);
+      pass.draw(vertices.length);
+      pass.end();
+      device.queue.submit([encoder.finish()]);
+
+      logStatus(
+        `2-Bit W Channel Verification:\n` +
+        `• Swatch 1 (w = -2 / 0b10): Red   (clamped to -1.0)\n` +
+        `• Swatch 2 (w = -1 / 0b11): Red   (exact -1.0)\n` +
+        `• Swatch 3 (w =  0 / 0b00): Gray  (exact  0.0)\n` +
+        `• Swatch 4 (w = +1 / 0b01): Green (exact +1.0)\n` +
+        `(Magenta would indicate an out-of-spec decoded value)`
+      );
+    }
+
+    init().catch((err) => {
+      console.error(err);
+      logStatus(`Error: ${err.message}`, true);
+    });
+  </script>
+</body>
+</html>
+

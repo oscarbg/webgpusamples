@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <title>Demo de @builtin(frag_depth) en WebGPU</title>
+  <style>
+    body { margin: 0; display: flex; justify-content: center; align-items: center; height: 100vh; background: #111; color: #fff; font-family: sans-serif; }
+    canvas { border: 1px solid #444; }
+  </style>
+</head>
+<body>
+<canvas id="gpuCanvas" width="500" height="500"></canvas>
+
+<script type="module">
+async function init() {
+  if (!navigator.gpu) {
+    document.body.innerHTML = "<p>WebGPU no está soportado en este navegador.</p>";
+    return;
+  }
+
+  const adapter = await navigator.gpu.requestAdapter();
+  const device = await adapter.requestDevice();
+  const canvas = document.getElementById('gpuCanvas');
+  const context = canvas.getContext('webgpu');
+  const format = navigator.gpu.getPreferredCanvasFormat();
+
+  context.configure({ device, format });
+
+  // Shader WGSL con escritura manual en @builtin(frag_depth)
+  const shaderCode = `
+    struct Uniforms {
+      color: vec4f,
+      time: f32,
+      useCustomDepth: u32,
+    };
+    @group(0) @binding(0) var<uniform> u: Uniforms;
+
+    struct VertexOutput {
+      @builtin(position) pos: vec4f,
+      @location(0) uv: vec2f,
+    };
+
+    @vertex
+    fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOutput {
+      // Cuadrado generado directamente en el vertex shader
+      var positions = array<vec2f, 6>(
+        vec2f(-0.7, -0.7), vec2f( 0.7, -0.7), vec2f(-0.7,  0.7),
+        vec2f(-0.7,  0.7), vec2f( 0.7, -0.7), vec2f( 0.7,  0.7)
+      );
+      var out: VertexOutput;
+      let p = positions[idx];
+      out.pos = vec4f(p, 0.0, 1.0);
+      out.uv = p * 0.5 + 0.5;
+      return out;
+    }
+
+    struct FragOutput {
+      @location(0) color: vec4f,
+      @builtin(frag_depth) depth: f32,
+    };
+
+    @fragment
+    fn fs_main(in: VertexOutput) -> FragOutput {
+      var out: FragOutput;
+      out.color = u.color;
+
+      if (u.useCustomDepth == 1u) {
+        // Onda dinámica entre 0.0 (cerca) y 1.0 (lejos)
+        out.depth = sin(in.uv.x * 10.0 + u.time) * 0.5 + 0.5;
+      } else {
+        // Profundidad fija en el centro (0.5)
+        out.depth = 0.5;
+      }
+      return out;
+    }
+  `;
+
+  const module = device.createShaderModule({ code: shaderCode });
+
+  // Pipeline con Depth-Stencil habilitado
+  const pipeline = device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module, entryPoint: 'vs_main' },
+    fragment: {
+      module,
+      entryPoint: 'fs_main',
+      targets: [{ format }],
+    },
+    depthStencil: {
+      format: 'depth24plus',
+      depthWriteEnabled: true,
+      depthCompare: 'less',
+    },
+  });
+
+  // Textura de profundidad (obligatoria en WebGPU para hacer depth test)
+  const depthTexture = device.createTexture({
+    size: [canvas.width, canvas.height],
+    format: 'depth24plus',
+    usage: GPUTextureUsage.RENDER_ATTACHMENT,
+  });
+
+  // Dos buffers de uniformes (uno por cada plano) para evitar sobrescrituras en el mismo frame
+  const createUniformBindGroup = () => {
+    const buffer = device.createBuffer({
+      size: 32, // Alineado a 16 bytes (vec4f + f32 + u32 + padding)
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    const bindGroup = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer } }],
+    });
+    return { buffer, bindGroup };
+  };
+
+  const redPlane = createUniformBindGroup();
+  const bluePlane = createUniformBindGroup();
+
+  // Datos estáticos para el plano rojo (profundidad fija)
+  const redData = new ArrayBuffer(32);
+  new Float32Array(redData, 0, 5).set([0.9, 0.2, 0.2, 1.0, 0.0]);
+  new Uint32Array(redData, 20, 1).set([0]);
+  device.queue.writeBuffer(redPlane.buffer, 0, redData);
+
+  const blueData = new ArrayBuffer(32);
+  const blueFloats = new Float32Array(blueData, 0, 5);
+  const blueInts = new Uint32Array(blueData, 20, 1);
+
+  function frame(now) {
+    // Actualizar tiempo para el plano azul
+    blueFloats.set([0.2, 0.6, 1.0, 1.0, now * 0.003]);
+    blueInts.set([1]);
+    device.queue.writeBuffer(bluePlane.buffer, 0, blueData);
+
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{
+        view: context.getCurrentTexture().createView(),
+        clearValue: { r: 0.1, g: 0.1, b: 0.1, a: 1.0 },
+        loadOp: 'clear',
+        storeOp: 'store',
+      }],
+      depthStencilAttachment: {
+        view: depthTexture.createView(),
+        depthClearValue: 1.0,
+        depthLoadOp: 'clear',
+        depthStoreOp: 'store',
+      },
+    });
+
+    pass.setPipeline(pipeline);
+
+    // Dibujar plano rojo
+    pass.setBindGroup(0, redPlane.bindGroup);
+    pass.draw(6);
+
+    // Dibujar plano azul
+    pass.setBindGroup(0, bluePlane.bindGroup);
+    pass.draw(6);
+
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+}
+
+init();
+</script>
+</body>
+</html>
+

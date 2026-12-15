@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WebGPU: srgb-linear &amp; display-p3-linear Canvas Demo</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #121212;
+      color: #eaeaea;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      margin: 0;
+      gap: 1rem;
+    }
+    canvas {
+      border: 2px solid #444;
+      border-radius: 6px;
+      background: #000;
+    }
+    .gui-panel {
+      position: fixed;
+      top: 16px;
+      right: 16px;
+      width: 290px;
+      background: #1f1f1f;
+      border: 1px solid #383838;
+      border-radius: 6px;
+      font-size: 13px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      overflow: hidden;
+    }
+    .gui-folder-header {
+      background: #2b2b2b;
+      padding: 8px 12px;
+      font-weight: 600;
+      cursor: pointer;
+      user-select: none;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      border-bottom: 1px solid #383838;
+    }
+    .gui-folder-header::before {
+      content: "▾";
+      display: inline-block;
+      transition: transform 0.15s ease;
+    }
+    .gui-panel.collapsed .gui-folder-header::before {
+      transform: rotate(-90deg);
+    }
+    .gui-panel.collapsed .gui-folder-body {
+      display: none;
+    }
+    .gui-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 12px;
+      border-bottom: 1px solid #2c2c2c;
+    }
+    .gui-row:last-child {
+      border-bottom: none;
+    }
+    .gui-row label {
+      color: #bdbdbd;
+    }
+    .gui-row select {
+      background: #2e2e2e;
+      color: #fff;
+      border: 1px solid #4a4a4a;
+      border-radius: 4px;
+      padding: 4px 8px;
+      font-family: monospace;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    #status {
+      width: 520px;
+      max-width: 92vw;
+      padding: 0.85rem 1rem;
+      border-radius: 6px;
+      background: #1e1e1e;
+      border: 1px solid #333;
+      font-family: monospace;
+      font-size: 0.85rem;
+      line-height: 1.45;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <!-- Collapsible "Color settings" folder -->
+  <aside class="gui-panel" id="guiPanel">
+    <div class="gui-folder-header" id="folderToggle">Color settings</div>
+    <div class="gui-folder-body">
+      <div class="gui-row">
+        <label for="formatSelect">format</label>
+        <select id="formatSelect">
+          <option value="rgba16float" selected>rgba16float</option>
+          <option value="preferred">preferred (8-bit SDR)</option>
+        </select>
+      </div>
+      <div class="gui-row">
+        <label for="colorSpaceSelect">colorSpace</label>
+        <select id="colorSpaceSelect">
+          <option value="srgb">srgb</option>
+          <option value="srgb-linear">srgb-linear</option>
+          <option value="display-p3">display-p3</option>
+          <option value="display-p3-linear" selected>display-p3-linear</option>
+        </select>
+      </div>
+      <div class="gui-row">
+        <label for="toneMappingSelect">toneMapping</label>
+        <select id="toneMappingSelect">
+          <option value="standard" selected>standard</option>
+          <option value="extended">extended</option>
+        </select>
+      </div>
+    </div>
+  </aside>
+
+  <canvas id="gpuCanvas" width="520" height="360"></canvas>
+  <div id="status">Initializing WebGPU...</div>
+
+  <script type="module">
+    const statusEl = document.getElementById("status");
+    const canvas = document.getElementById("gpuCanvas");
+    const formatSelect = document.getElementById("formatSelect");
+    const colorSpaceSelect = document.getElementById("colorSpaceSelect");
+    const toneMappingSelect = document.getElementById("toneMappingSelect");
+    const guiPanel = document.getElementById("guiPanel");
+
+    document.getElementById("folderToggle").addEventListener("click", () => {
+      guiPanel.classList.toggle("collapsed");
+    });
+
+    function logStatus(msg, isError = false) {
+      statusEl.textContent = msg;
+      statusEl.style.color = isError ? "#ff6b6b" : "#8ce99a";
+    }
+
+    async function init() {
+      if (!navigator.gpu) {
+        throw new Error("WebGPU is not supported in this browser.");
+      }
+
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) {
+        throw new Error("No suitable GPUAdapter found.");
+      }
+
+      const device = await adapter.requestDevice();
+      const context = canvas.getContext("webgpu");
+      const preferredFormat = navigator.gpu.getPreferredCanvasFormat();
+      formatSelect.options[1].textContent = `${preferredFormat} (SDR)`;
+
+      const shaderModule = device.createShaderModule({
+        code: `
+          struct VSOut {
+            @builtin(position) pos: vec4f,
+            @location(0) uv: vec2f,
+          };
+
+          @vertex
+          fn vs(@builtin(vertex_index) vid: u32) -> VSOut {
+            var pos = array<vec2f, 6>(
+              vec2f(-1.0, -1.0), vec2f( 1.0, -1.0), vec2f(-1.0,  1.0),
+              vec2f(-1.0,  1.0), vec2f( 1.0, -1.0), vec2f( 1.0,  1.0)
+            );
+            var uv = array<vec2f, 6>(
+              vec2f(0.0, 1.0), vec2f(1.0, 1.0), vec2f(0.0, 0.0),
+              vec2f(0.0, 0.0), vec2f(1.0, 1.0), vec2f(1.0, 0.0)
+            );
+            var out: VSOut;
+            out.pos = vec4f(pos[vid], 0.0, 1.0);
+            out.uv = uv[vid];
+            return out;
+          }
+
+          @fragment
+          fn fs(in: VSOut) -> @location(0) vec4f {
+            let x = in.uv.x;
+            let y = in.uv.y;
+
+            if (y < 0.333) {
+              return vec4f(x, x, x, 1.0);
+            }
+            if (y < 0.666) {
+              if (x < 0.333) { return vec4f(1.0, 0.0, 0.0, 1.0); }
+              if (x < 0.666) { return vec4f(0.0, 1.0, 0.0, 1.0); }
+              return vec4f(0.0, 0.0, 1.0, 1.0);
+            }
+            let hdrVal = 1.0 + x;
+            return vec4f(hdrVal, hdrVal, hdrVal, 1.0);
+          }
+        `,
+      });
+
+      const pipelines = new Map();
+      function getPipeline(format) {
+        if (!pipelines.has(format)) {
+          pipelines.set(
+            format,
+            device.createRenderPipeline({
+              layout: "auto",
+              vertex: { module: shaderModule, entryPoint: "vs" },
+              fragment: {
+                module: shaderModule,
+                entryPoint: "fs",
+                targets: [{ format }],
+              },
+              primitive: { topology: "triangle-list" },
+            })
+          );
+        }
+        return pipelines.get(format);
+      }
+
+      function configureAndRender(allowFallback = false) {
+        const chosenFormat =
+          formatSelect.value === "preferred" ? preferredFormat : "rgba16float";
+        const selectedColorSpace = colorSpaceSelect.value;
+        const selectedToneMapping = toneMappingSelect.value;
+
+        try {
+          context.configure({
+            device,
+            format: chosenFormat,
+            colorSpace: selectedColorSpace,
+            toneMapping: { mode: selectedToneMapping },
+            alphaMode: "opaque",
+          });
+        } catch (err) {
+          // If Firefox rejects rgba16float on initial load, fall back to preferred SDR format
+          if (allowFallback && chosenFormat === "rgba16float") {
+            formatSelect.value = "preferred";
+            colorSpaceSelect.value = "srgb";
+            configureAndRender(false);
+            statusEl.textContent +=
+              `\n\nFallback note: "${chosenFormat}" threw:\n${err.message}`;
+            return;
+          }
+
+          logStatus(
+            `Failed to configure canvas:\n${err.message}\n\n` +
+            `Tip: On Firefox, switch format to "${preferredFormat} (SDR)".`,
+            true
+          );
+          return;
+        }
+
+        const activeConfig = context.getConfiguration?.() ?? {
+          format: chosenFormat,
+          colorSpace: selectedColorSpace,
+        };
+
+        const encoder = device.createCommandEncoder();
+        const pass = encoder.beginRenderPass({
+          colorAttachments: [
+            {
+              view: context.getCurrentTexture().createView(),
+              loadOp: "clear",
+              clearValue: { r: 0, g: 0, b: 0, a: 1 },
+              storeOp: "store",
+            },
+          ],
+        });
+        pass.setPipeline(getPipeline(chosenFormat));
+        pass.draw(6);
+        pass.end();
+        device.queue.submit([encoder.finish()]);
+
+        const isWideGamutScreen = window.matchMedia("(color-gamut: p3)").matches;
+        const isHdrScreen = window.matchMedia("(dynamic-range: high)").matches;
+
+        logStatus(
+          `Configured Canvas Successfully\n` +
+          `• format:       "${activeConfig.format}"\n` +
+          `• colorSpace:   "${activeConfig.colorSpace ?? "srgb (default)"}"\n` +
+          `• toneMapping:  "${activeConfig.toneMapping?.mode ?? "standard (default)"}"\n` +
+          `• Display Info: P3 Gamut=${isWideGamutScreen}, HDR=${isHdrScreen}`
+        );
+      }
+
+      formatSelect.addEventListener("change", () => configureAndRender(false));
+      colorSpaceSelect.addEventListener("change", () => configureAndRender(false));
+      toneMappingSelect.addEventListener("change", () => configureAndRender(false));
+
+      configureAndRender(true);
+    }
+
+    init().catch((err) => {
+      console.error(err);
+      logStatus(`Error: ${err.message}`, true);
+    });
+  </script>
+</body>
+</html>
+
