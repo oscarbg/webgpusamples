@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WebGPU Timestamp Query - Render Passes</title>
+  <style>
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0d1117;
+      color: #e6edf3;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 24px;
+    }
+    h1 {
+      font-size: 1.4rem;
+      margin-bottom: 12px;
+    }
+    canvas {
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      background: #000;
+      max-width: 100%;
+    }
+    #hud {
+      margin-top: 16px;
+      padding: 14px 18px;
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.95rem;
+      line-height: 1.6;
+      min-width: 380px;
+    }
+    .error {
+      color: #ff7b72;
+    }
+    .note {
+      margin-top: 10px;
+      font-size: 0.8rem;
+      color: #8b949e;
+      max-width: 520px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <h1>WebGPU Render Pass Timestamp Query</h1>
+  <canvas id="canvas" width="512" height="512"></canvas>
+  <div id="hud">Initializing WebGPU...</div>
+  <p class="note">
+    Note: Browsers quantize WebGPU timestamps to 100 µs (0.1 ms) increments by default for security.
+  </p>
+
+  <script type="module">
+    const hud = document.getElementById('hud');
+    const canvas = document.getElementById('canvas');
+
+    function showError(msg) {
+      hud.innerHTML = `<span class="error">${msg}</span>`;
+      console.error(msg);
+    }
+
+    async function init() {
+      if (!navigator.gpu) {
+        return showError('WebGPU is not supported in this browser.');
+      }
+
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) {
+        return showError('Failed to get GPUAdapter.');
+      }
+
+      if (!adapter.features.has('timestamp-query')) {
+        return showError("Adapter does not support the 'timestamp-query' feature.");
+      }
+
+      const device = await adapter.requestDevice({
+        requiredFeatures: ['timestamp-query'],
+      });
+
+      const context = canvas.getContext('webgpu');
+      const format = navigator.gpu.getPreferredCanvasFormat();
+      context.configure({ device, format, alphaMode: 'opaque' });
+
+      // 4 timestamps total:
+      // [0, 1] = Pass 1 (Background Clear)
+      // [2, 3] = Pass 2 (Heavy Triangle Draw)
+      const queryCount = 4;
+      const queryByteSize = queryCount * BigInt64Array.BYTES_PER_ELEMENT;
+
+      const querySet = device.createQuerySet({
+        type: 'timestamp',
+        count: queryCount,
+      });
+
+      const resolveBuffer = device.createBuffer({
+        size: queryByteSize,
+        usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+      });
+
+      // Double-buffered readback so we never block frame rendering
+      const readBuffers = [
+        device.createBuffer({ size: queryByteSize, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }),
+        device.createBuffer({ size: queryByteSize, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }),
+      ];
+      const isMapped = [false, false];
+
+      // Uniform buffer for rotation angle
+      const uniformBuffer = device.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+
+      const shaderModule = device.createShaderModule({
+        code: /* wgsl */ `
+          struct Uniforms {
+            angle: f32,
+          };
+          @group(0) @binding(0) var<uniform> u: Uniforms;
+
+          struct VSOut {
+            @builtin(position) pos: vec4f,
+            @location(0) color: vec3f,
+          };
+
+          @vertex
+          fn vs(@builtin(vertex_index) idx: u32) -> VSOut {
+            var positions = array<vec2f, 3>(
+              vec2f( 0.0,  0.65),
+              vec2f(-0.65, -0.55),
+              vec2f( 0.65, -0.55)
+            );
+            var colors = array<vec3f, 3>(
+              vec3f(1.0, 0.25, 0.45),
+              vec3f(0.20, 0.85, 0.55),
+              vec3f(0.25, 0.55, 1.0)
+            );
+
+            let p = positions[idx];
+            let c = cos(u.angle);
+            let s = sin(u.angle);
+            let rotated = vec2f(p.x * c - p.y * s, p.x * s + p.y * c);
+
+            var out: VSOut;
+            out.pos = vec4f(rotated, 0.0, 1.0);
+            out.color = colors[idx];
+            return out;
+          }
+
+          @fragment
+          fn fs(in: VSOut) -> @location(0) vec4f {
+            // Extra math loop so Pass 2 registers measurable GPU time
+            var col = in.color;
+            for (var i = 0; i < 64; i++) {
+              col = sin(col * 3.14159 + f32(i) * 0.01) * 0.5 + 0.5;
+            }
+            return vec4f(mix(in.color, col, 0.35), 1.0);
+          }
+        `,
+      });
+
+      const pipeline = device.createRenderPipeline({
+        layout: 'auto',
+        vertex: { module: shaderModule, entryPoint: 'vs' },
+        fragment: { module: shaderModule, entryPoint: 'fs', targets: [{ format }] },
+        primitive: { topology: 'triangle-list' },
+      });
+
+      const bindGroup = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: { buffer: uniformBuffer } }],
+      });
+
+      let frameIndex = 0;
+      let pass1Avg = 0;
+      let pass2Avg = 0;
+
+      function frame(timeMs) {
+        const angle = timeMs * 0.001;
+        device.queue.writeBuffer(uniformBuffer, 0, new Float32Array([angle]));
+
+        const textureView = context.getCurrentTexture().createView();
+        const encoder = device.createCommandEncoder();
+
+        // --- Render Pass 1: Clear Pass ---
+        const pass1 = encoder.beginRenderPass({
+          colorAttachments: [{
+            view: textureView,
+            clearValue: { r: 0.06, g: 0.08, b: 0.12, a: 1.0 },
+            loadOp: 'clear',
+            storeOp: 'store',
+          }],
+          timestampWrites: {
+            querySet,
+            beginningOfPassWriteIndex: 0,
+            endOfPassWriteIndex: 1,
+          },
+        });
+        pass1.end();
+
+        // --- Render Pass 2: Geometry Draw Pass (loads Pass 1 output) ---
+        const pass2 = encoder.beginRenderPass({
+          colorAttachments: [{
+            view: textureView,
+            loadOp: 'load',
+            storeOp: 'store',
+          }],
+          timestampWrites: {
+            querySet,
+            beginningOfPassWriteIndex: 2,
+            endOfPassWriteIndex: 3,
+          },
+        });
+        pass2.setPipeline(pipeline);
+        pass2.setBindGroup(0, bindGroup);
+        // Draw multiple instances to produce clear GPU timing
+        pass2.draw(3, 500, 0, 0);
+        pass2.end();
+
+        // Resolve timestamps into resolveBuffer
+        encoder.resolveQuerySet(querySet, 0, queryCount, resolveBuffer, 0);
+
+        // Copy to whichever readBuffer is currently unmapped
+        const bufIdx = frameIndex % 2;
+        const canCopy = !isMapped[bufIdx];
+        if (canCopy) {
+          encoder.copyBufferToBuffer(resolveBuffer, 0, readBuffers[bufIdx], 0, queryByteSize);
+        }
+
+        device.queue.submit([encoder.finish()]);
+
+        // Read back asynchronously without blocking requestAnimationFrame
+        if (canCopy) {
+          isMapped[bufIdx] = true;
+          readBuffers[bufIdx].mapAsync(GPUMapMode.READ).then(() => {
+            const times = new BigUint64Array(readBuffers[bufIdx].getMappedRange());
+            const pass1Ms = Number(times[1] - times[0]) / 1_000_000;
+            const pass2Ms = Number(times[3] - times[2]) / 1_000_000;
+            readBuffers[bufIdx].unmap();
+            isMapped[bufIdx] = false;
+
+            // Exponential moving average for smooth display
+            pass1Avg = pass1Avg === 0 ? pass1Ms : pass1Avg * 0.9 + pass1Ms * 0.1;
+            pass2Avg = pass2Avg === 0 ? pass2Ms : pass2Avg * 0.9 + pass2Ms * 0.1;
+
+            hud.innerHTML = `
+              <div><strong>Pass 1 (Clear):</strong> ${pass1Ms.toFixed(3)} ms (avg: ${pass1Avg.toFixed(3)} ms)</div>
+              <div><strong>Pass 2 (Draw):&nbsp;</strong> ${pass2Ms.toFixed(3)} ms (avg: ${pass2Avg.toFixed(3)} ms)</div>
+              <div><strong>Total GPU:&nbsp;&nbsp;&nbsp;&nbsp;</strong> ${(pass1Ms + pass2Ms).toFixed(3)} ms</div>
+            `;
+          });
+        }
+
+        frameIndex++;
+        requestAnimationFrame(frame);
+      }
+
+      requestAnimationFrame(frame);
+    }
+
+    init();
+  </script>
+</body>
+</html>
+
